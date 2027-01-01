@@ -1,104 +1,68 @@
+# Study-Guard-AI
 
-An AI tool that uses ADB to randomly check your phone screen and remind you to study.
-一款通过 ADB 随机检查手机屏幕并提醒你学习的 AI 工具。
-
----
-
-## 📌 Functions / 功能
-
-| English | 中文 |
-| --- | --- |
-| Randomly capture screenshots via ADB. | 通过 ADB 随机截取手机屏幕。 |
-| Use AI to judge whether you are studying or playing games. | 使用 AI 判断你是在学习还是在玩游戏。 |
-| Support HTTP chat. | 支持 HTTP 在线聊天。 |
+定时截屏并通过 OCR + AI 判断你是在学习还是摸鱼，支持 **手机端（`main` 分支 / ADB）** 与 **电脑端（`for-pc` 分支 / PC）** 两种模式。  
+An AI study supervisor that periodically captures your screen, extracts text via OCR, and reminds or intervenes when you slack off — supporting both **Android via ADB (`main`)** and **Windows PC (`for-pc`)**.
 
 ---
 
-## ❓ How It Works / 工作原理
+## 两种运行逻辑 / Two Modes
 
-| Step | English | 中文 |
-| --- | --- | --- |
-| 1 | Set up ADB and connect your phone to your computer via USB or Wi-Fi debugging. | 配置 ADB，并通过 USB 或无线调试将手机连接到电脑。 |
-| 2 | Fill in the config fields in `app.py` (OCR path and API key). | 在 `app.py` 中填写配置项（OCR 路径与 API 密钥）。 |
-| 3 | Run `app.py`. | 运行 `app.py`。 |
-| 4 | Done. Now you can chat online and manage your screen time. | 完成。现在你可以在线聊天并管理你的屏幕使用时间。 |
+### 1. 手机端逻辑（`main` 分支 · ADB 模式）
+1. **设备连接**：启动时通过 `adb`（USB 或无线调试）连接安卓手机。
+2. **智能调度**：AI 根据 `history.json` 中的历史 OCR 记录决定本次是否需要截屏。
+3. **手机截屏 + OCR**：通过 `adb exec-out screencap -p` 截取手机屏幕，调用外部离线 OCR（如 Umi-OCR）提取文字。
+4. **AI 判断与干预**：
+   - 将 OCR 文字发给 DeepSeek 判断 `学习` 或 `摸鱼`，并动态决定下次检查间隔（30–3600 秒）。
+   - 若判定摸鱼：推送提醒消息到网页端，执行 `adb shell am force-stop` 强杀 `NON_STUDY_PACKAGES` 列表中的娱乐应用，并调用 `phone_mcp.py` 锁屏。
+5. **网页聊天控制**：支持通过 `phone_mcp.py` 调用 `lock_screen` 和 `wake_screen`。
+
+### 2. 电脑端逻辑（`for-pc` 分支 · PC 模式）
+1. **免 ADB 启动**：无需连接手机，启动后直接开启本地网页控制台与后台监控循环。
+2. **智能调度**：AI 根据 `history.json` 中的历史 OCR 记录决定本次是否需要截屏。
+3. **电脑截屏 + 本地 OCR + 任务采集**：
+   - 使用 `mss` 截取电脑全屏（等效 `PrtSc`），保存为临时 `screen.png`。
+   - 通过项目内置的 `ocr/ocr.bat`（基于 `rapidocr-onnxruntime`）提取屏幕文字，识别后立即删除临时截图与结果文件。
+   - 同时在终端查询当前正在运行的有窗口任务与进程（`Get-Process` / `tasklist`）。
+4. **AI 判断与终端执行**：
+   - 将 **OCR 文字 + 当前运行任务列表** 一并发送给 DeepSeek。
+   - AI 返回：是否学习/摸鱼、下次检查间隔（30–3600 秒）、需要终止的摸鱼进程（`KILL`）、是否锁屏（`LOCK`）以及简短提醒。
+   - 若需要干预：在终端执行 `taskkill /F /IM` 终止指定摸鱼进程（内置 `PROTECTED_PROCESSES` 白名单防止误杀系统/终端/自身进程），必要时调用 `LockWorkStation` 锁定电脑屏幕。
+5. **网页聊天控制**：聊天框内置 PC 工具（`list_running_tasks`、`kill_process`、`lock_screen`），可直接对话让 AI 查看任务、结束进程或锁屏。
 
 ---
 
-## 🛠 Requirements / 环境要求
+## 准备 / Requirements
 
-| Dependency / 依赖 | Description / 说明 |
-| --- | --- |
-| **Python 3.x** | 运行主程序 / Runs the main program |
-| **ADB** | Android Debug Bridge，用于控制手机 / Android Debug Bridge, controls the phone |
-| **Offline OCR** | 从截图中读取文字 / Reads text from screenshots |
-| **API Key** | 调用 AI 模型 / Calls the AI model |
-| **Computer & Target Phone** | 一台电脑与一台目标手机 / A computer and a target phone |
+- Python 3.10+
+- DeepSeek API Key
+- **手机端（`main` 分支）**额外需要：[Android platform-tools](https://developer.android.com/tools/releases/platform-tools)（`adb` 加入 PATH）、[Umi-OCR](https://github.com/hiroi-sora/Umi-OCR)（或其它命令行 OCR）及开启调试的安卓手机
+- **电脑端（`for-pc` 分支）**开箱即用：依赖与本地 RapidOCR（`rapidocr-onnxruntime`）已包含在 `requirements.txt` 与 `ocr/` 目录中
 
----
-
-## 🚀 Quick Start / 快速开始
-
-### 1. Clone the repository / 克隆仓库
+## 开始 / Quick start (Windows)
 
 ```bash
-git clone https://github.com/xingdanyun0519-collab/p.git
-cd p
-```
+git clone https://github.com/xclowdiyun/Study-Guard-AI.git
+cd Study-Guard-AI
+# 如需使用电脑端，切换到 for-pc 分支：
+git checkout for-pc
 
-### 2. Set up virtual environment & install dependencies / 创建虚拟环境并安装依赖
-
-```bash
 python -m venv .venv
 .venv\Scripts\pip install -r requirements.txt
+copy config.example.json config.json
 ```
 
-> **Note / 提示**：Windows 用户使用上面的命令；Linux / macOS 用户请将 `.venv\Scripts\` 替换为 `.venv/bin/`。
-> Windows users use the command above; Linux / macOS users should replace `.venv\Scripts\` with `.venv/bin/`.
-
-### 3. Configure settings in `app.py` / 在 `app.py` 中配置
-
-| Field / 配置项 | Description / 说明 |
-| --- | --- |
-| `OCR_EXE_PATH` | Path to your offline OCR tool (e.g., Umi-OCR) / 离线 OCR 工具的路径（例如 Umi-OCR） |
-| `DEEPSEEK_API_KEY` | Your API key / 你的 API 密钥 |
-
-### 4. Run / 运行
+在 `config.json` 里填写 `DEEPSEEK_API_KEY`（PC 版默认自动使用 `ocr/ocr.bat`，无需额外填写 OCR 路径；换其它 OCR 工具时可配置 `OCR_EXE_PATH` 或修改 `app.py` 中的 `OCR_COMMAND`），然后运行：
 
 ```bash
 .venv\Scripts\python app.py
 ```
 
----
+浏览器会自动打开 http://127.0.0.1:8000 。
 
-## 📁 Project Structure / 项目结构
+## 隐私 / Privacy
 
-```text
-├── app.py              # Main program / 主程序
-├── web/                # Web frontend / 网页前端
-│   ├── index.html
-│   ├── app.js
-│   └── style.css
-├── requirements.txt    # Python dependencies / Python 依赖
-├── chat.json           # Chat history / 聊天记录
-├── history.json        # Screenshot history / 截图历史
-└── ui.xml              # UI config / 界面配置
-```
+- 截图（`screen.png`）和 OCR 临时结果（`ocr_result.txt`）在每次识别完成后立即删除。
+- **屏幕上识别出的文字会保存在本地 `history.json`，并发送给 DeepSeek**（每次最近 20 条），聊天记录保存在 `chat.json`。
+- 手机端检测到摸鱼时会关闭 `NON_STUDY_PACKAGES` 中的应用；电脑端检测到摸鱼时仅会终止 AI 指定且不在 `PROTECTED_PROCESSES` 白名单中的进程。
 
----
-
-## 📝 Notes / 注意事项
-
-| # | English | 中文 |
-| --- | --- | --- |
-| 1 | OCR only captures text from the screen. It does not record images. | OCR 仅提取屏幕上的文字，不会保存图像。 |
-| 2 | When you change OCR tools, update `OCR_COMMAND` near the top of `app.py`. | 更换 OCR 工具时，请更新 `app.py` 顶部的 `OCR_COMMAND`。 |
-| 3 | To force-close apps, edit `NON_STUDY_PACKAGES` in `app.py`. | 如需强制关闭应用，请修改 `app.py` 中的 `NON_STUDY_PACKAGES`。 |
-| 4 | This project sends OCR text and chat history to the AI API. Avoid putting private content into chats if you do not want it processed remotely. | 本项目会将 OCR 文本与聊天记录发送至 AI API。如不希望内容被远程处理，请勿在聊天中输入隐私信息。 |
-| 5 | For personal study only. | 仅供个人学习使用。 |
-
----
-
-## 📄 License / 许可
-
-For personal study only. / 仅供个人学习使用。
+仅供个人学习使用 / For personal study only.
