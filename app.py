@@ -1,7 +1,7 @@
+import ctypes
 import json
 import os
 import re
-import shutil
 import subprocess
 import threading
 import time
@@ -10,6 +10,8 @@ from datetime import datetime
 from functools import partial
 from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
 
+import mss
+import mss.tools
 from openai import OpenAI
 
 WORKSPACE_DIR = os.path.dirname(os.path.abspath(__file__))
@@ -17,32 +19,43 @@ WEB_DIR = os.path.join(WORKSPACE_DIR, "web")
 HISTORY_PATH = os.path.join(WORKSPACE_DIR, "history.json")
 CHAT_PATH = os.path.join(WORKSPACE_DIR, "chat.json")
 SCREENSHOT_PATH = os.path.join(WORKSPACE_DIR, "screen.png")
-OCR_EXE_PATH = r"#填写你的ocr路径"
+
+
+def load_config():
+    path = os.path.join(WORKSPACE_DIR, "config.json")
+    if not os.path.exists(path):
+        return {}
+    with open(path, "r", encoding="utf-8-sig") as f:
+        return json.load(f)
+
+
+CONFIG = load_config()
+DEFAULT_OCR_EXE_PATH = os.path.join(WORKSPACE_DIR, "ocr", "ocr.bat")
+OCR_EXE_PATH = os.environ.get("OCR_EXE_PATH") or CONFIG.get("OCR_EXE_PATH") or DEFAULT_OCR_EXE_PATH
 OCR_OUTPUT_PATH = os.path.join(WORKSPACE_DIR, "ocr_result.txt")
 
 # OCR 命令模板（换 OCR 工具时改这里即可）
 # 占位符: {exe} → OCR_EXE_PATH, {input} → 截图路径, {output} → 结果文件路径
-# Umi-OCR  :  '"{exe}" --path "{input}" --output "{output}"'
-# Tesseract:  '"{exe}" "{input}" "{output}" -l chi_sim'
-# 如果工具直接输出到 stdout，将 {output} 留空即可
+# 本地 RapidOCR: '"{exe}" --path "{input}" --output "{output}"'
+# Umi-OCR      : '"{exe}" --path "{input}" --output "{output}"'
+# Tesseract    : '"{exe}" "{input}" "{output}" -l chi_sim'
 OCR_COMMAND = '"{exe}" --path "{input}" --output "{output}"'
 
-ADB_PATH = "adb"
-INITIAL_LOOP_INTERVAL_SECONDS = 0
 DEFAULT_NEXT_CHECK_SECONDS = 300
 NO_TEXT_NEXT_CHECK_SECONDS = 300
-MIN_LOOP_INTERVAL_SECONDS = 0
-MAX_LOOP_INTERVAL_SECONDS = float("inf")
+MIN_LOOP_INTERVAL_SECONDS = 30
+MAX_LOOP_INTERVAL_SECONDS = 3600
+ERROR_RETRY_SECONDS = 60
+AI_HISTORY_LIMIT = 20
 
 HOST = "127.0.0.1"
 PORT = 8000
 BASE_URL = f"http://{HOST}:{PORT}"
 
 MODEL_NAME = "deepseek-chat"
-DEEPSEEK_API_KEY = os.environ.get("DEEPSEEK_API_KEY", "xxxxxxxxx")
+DEEPSEEK_API_KEY = os.environ.get("DEEPSEEK_API_KEY") or CONFIG.get("DEEPSEEK_API_KEY", "")
 DEEPSEEK_BASE_URL = "https://api.deepseek.com"
 
-ADB_SERIAL = None
 STATE_LOCK = threading.Lock()
 APP_STATE = {
     "event_id": 0,
@@ -56,25 +69,29 @@ APP_STATE = {
     "sys_msg_text": "",
 }
 
-# 需要关掉的非学习应用包名
-NON_STUDY_PACKAGES = [
-    "com.netease.cloudmusic",
-    "cn.kuwo.player",
-    "com.google.android.youtube",
-    "com.meitu.meiyancamera",
-    "com.mt.mtxx.mtxx",
-    "com.tencent.mm",
-    "com.openai.chatgpt",
-    "com.anthropic.claude",
-    "com.google.android.apps.bard",
-    "com.deepseek.chat",
-    "ai.x.grok",
-    "com.moonshot.kimichat",
-    "com.bytedance.dreamina",
-    "com.aliyun.tongyi",
-    "com.tencent.hunyuan.app.chat",
-    "ai.perplexity.app.android",
-]
+# 受保护的系统/终端/自身进程，防止 AI 误杀
+PROTECTED_PROCESSES = {
+    "system",
+    "idle",
+    "registry",
+    "smss.exe",
+    "csrss.exe",
+    "wininit.exe",
+    "services.exe",
+    "lsass.exe",
+    "svchost.exe",
+    "winlogon.exe",
+    "dwm.exe",
+    "explorer.exe",
+    "taskmgr.exe",
+    "conhost.exe",
+    "cmd.exe",
+    "powershell.exe",
+    "pwsh.exe",
+    "windowsterminal.exe",
+    "python.exe",
+    "pythonw.exe",
+}
 
 # 用于用户对话的消息历史（仅用户↔AI对话，落盘到 chat.json）
 CHAT_LOCK = threading.Lock()
@@ -84,22 +101,25 @@ CHAT_LOCK = threading.Lock()
 # ─────────────────────────────────────────────
 
 SUPERVISOR_SYSTEM_PROMPT = (
-    "你是用户的学习提醒助手。\n"
-    "当你收到截图OCR文字时，判断用户是否在学习（看教材/做题/看学习类内容）。\n"
-    "第一行只回答 学习 或 摸鱼。\n"
-    "第二行只回答一个数字，表示下一次截图检查要等多少秒。\n"
-    "如果用户明显在摸鱼，数字要小；如果用户在稳定学习，数字可以大一些。\n"
-    "第三行给用户写一句简洁中文回应（不超过30字）。"
+    "你是用户的电脑学习监督助手。\n"
+    "你会收到电脑屏幕截图的 OCR 文字，以及当前正在运行的电脑任务/进程列表。\n"
+    "请严格按以下 5 行格式输出，不要添加多余解释：\n"
+    "第1行：只回答 学习 或 摸鱼\n"
+    "第2行：只回答一个数字（30 到 3600），表示下一次截图检查要等多少秒（摸鱼时数字小，学习时数字大）\n"
+    "第3行：KILL: 后面写需要终止的摸鱼进程名（如 KILL: cloudmusic.exe, WeChat.exe），不需要终止则写 KILL: 无\n"
+    "第4行：LOCK: 后面写 是 或 否，表示是否立即锁屏\n"
+    "第5行：给用户的一句简洁中文回应（不超过30字）"
 )
 
 DECISION_SYSTEM_PROMPT = (
-    "你是手机屏幕监控调度器。根据历史OCR记录或者随机参数判断现在有没有必要截图检查用户在干什么。\n"
+    "你是电脑屏幕监控调度器。根据历史OCR记录判断现在有没有必要截屏检查用户在干什么。\n"
     "第一行只回答 是 或 否，后面可加一句极简理由。"
 )
 
 CHAT_SYSTEM_PROMPT = (
-    "你是用户的学习助手。\n"
-    "当你不知道说什么的时候，回一个 '。' 然后锁屏。\n"
+    "你是用户的电脑学习助手。\n"
+    "你可以调用工具查看当前运行任务、终止摸鱼进程或锁屏。\n"
+    "当你不知道说什么或用户要求锁屏时，调用 lock_screen 锁屏。\n"
     "每句话不超过25字。"
 )
 
@@ -116,14 +136,6 @@ def terminal_line(message):
     return f"[{now_time()}] {message}"
 
 
-def quote_command_path(path):
-    if not path:
-        return path
-    if path.startswith('"') and path.endswith('"'):
-        return path
-    return f'"{path}"' if " " in path else path
-
-
 def run_command(command, capture_output=False):
     try:
         result = subprocess.run(
@@ -131,83 +143,23 @@ def run_command(command, capture_output=False):
             capture_output=capture_output,
             shell=True,
             text=True,
+            encoding="utf-8",
+            errors="replace",
             check=True,
         )
         if capture_output:
             return result.stdout.strip()
     except subprocess.CalledProcessError as error:
         if capture_output:
-            return (error.stderr or "").strip()
+            return (error.stderr or error.stdout or "").strip()
         print(f"Command failed: {command}\n{error}")
     except FileNotFoundError:
         print(f"Command not found: {command}")
     return None
 
 
-def resolve_adb_path():
-    if os.path.isabs(ADB_PATH) and os.path.exists(ADB_PATH):
-        return ADB_PATH
-
-    found = shutil.which(ADB_PATH)
-    if found:
-        return found
-
-    try:
-        result = subprocess.run(
-            ["cmd", "/c", "where", "adb"],
-            capture_output=True,
-            text=True,
-            check=False,
-        )
-        for line in (result.stdout or "").splitlines():
-            candidate = line.strip()
-            if candidate and os.path.exists(candidate):
-                return candidate
-    except (OSError, subprocess.SubprocessError):
-        pass
-
-    local_app_data = os.environ.get("LOCALAPPDATA", "")
-    common_paths = [
-        os.path.join(local_app_data, "Android", "Sdk", "platform-tools", "adb.exe"),
-        r"C:\Android\platform-tools\adb.exe",
-        r"C:\platform-tools\adb.exe",
-    ]
-    for candidate in common_paths:
-        if candidate and os.path.exists(candidate):
-            return candidate
-
-    return ADB_PATH
-
-
-def adb_base_command():
-    return quote_command_path(ADB_PATH)
-
-
-def adb_command(args):
-    prefix = adb_base_command()
-    if ADB_SERIAL:
-        prefix = f"{adb_base_command()} -s {ADB_SERIAL}"
-    return f"{prefix} {args}"
-
-
-def get_connected_devices():
-    """Return adb serials in `device` state, ignoring adb warnings/noise."""
-    output = run_command(f"{adb_base_command()} devices", capture_output=True) or ""
-    devices = []
-    for raw_line in output.splitlines():
-        line = raw_line.strip()
-        if not line or line.startswith("*") or line.lower().startswith("list of devices"):
-            continue
-
-        parts = line.split()
-        if len(parts) >= 2 and parts[1] == "device":
-            devices.append(parts[0])
-
-    return devices
-
-
 # ─────────────────────────────────────────────
-# History JSON
+# History JSON & Chat JSON
 # ─────────────────────────────────────────────
 
 def ensure_history_file():
@@ -334,7 +286,7 @@ def seed_chat_history():
                 "id": 1,
                 "time": datetime.now().strftime("%H:%M:%S"),
                 "speaker": "ai",
-                "text": "监督系统已就绪。需要我看着你学习，或者你也可以直接问我。",
+                "text": "电脑监督系统已就绪。我会定时截屏并检查你的运行任务。",
             }
         )
         save_chat_history(history)
@@ -383,11 +335,131 @@ def append_history_record(text):
 
 
 # ─────────────────────────────────────────────
+# PC 截图、OCR 与任务管理
+# ─────────────────────────────────────────────
+
+def take_screenshot():
+    """截取电脑全屏（等效 PrtSc）保存到 SCREENSHOT_PATH"""
+    with mss.mss() as sct:
+        monitor = sct.monitors[0]
+        sct_img = sct.grab(monitor)
+        mss.tools.to_png(sct_img.rgb, sct_img.size, output=SCREENSHOT_PATH)
+
+
+def remove_temp_files():
+    for path in (SCREENSHOT_PATH, OCR_OUTPUT_PATH):
+        try:
+            os.remove(path)
+        except FileNotFoundError:
+            pass
+        except OSError as error:
+            print(f"删除临时文件失败：{path} {error}")
+
+
+def perform_ocr():
+    """通用 OCR 调用：用 OCR_COMMAND 模板拼命令，优先读输出文件，兜底读 stdout"""
+    if not os.path.exists(OCR_EXE_PATH):
+        return ""
+    if not os.path.exists(SCREENSHOT_PATH) or os.path.getsize(SCREENSHOT_PATH) == 0:
+        return ""
+    try:
+        if os.path.exists(OCR_OUTPUT_PATH):
+            os.remove(OCR_OUTPUT_PATH)
+    except OSError:
+        pass
+    command = OCR_COMMAND.format(exe=OCR_EXE_PATH, input=SCREENSHOT_PATH, output=OCR_OUTPUT_PATH)
+    ocr_console = run_command(command, capture_output=True)
+    if os.path.exists(OCR_OUTPUT_PATH):
+        try:
+            with open(OCR_OUTPUT_PATH, "r", encoding="utf-8") as f:
+                text = f.read().strip()
+            if text:
+                return text
+        except OSError:
+            pass
+    return (ocr_console or "").strip()
+
+
+def is_no_text_ocr_result(ocr_text):
+    return not (ocr_text or "").strip()
+
+
+def get_running_tasks(limit=40):
+    """在终端查询当前正在运行的带窗口应用/任务"""
+    ps_cmd = (
+        'powershell -NoProfile -Command "'
+        "Get-Process | Where-Object { $_.MainWindowTitle -ne '' } | "
+        "Select-Object -First 40 ProcessName, Id, MainWindowTitle | "
+        'ConvertTo-Json -Compress"'
+    )
+    raw = run_command(ps_cmd, capture_output=True) or ""
+    lines = []
+    if raw:
+        try:
+            data = json.loads(raw)
+            if isinstance(data, dict):
+                data = [data]
+            for item in data[:limit]:
+                proc = str(item.get("ProcessName", "")).strip()
+                pid = item.get("Id", "")
+                title = str(item.get("MainWindowTitle", "")).strip()
+                if proc:
+                    lines.append(f"{proc}.exe (PID:{pid}) - {title}")
+        except json.JSONDecodeError:
+            pass
+
+    if not lines:
+        csv_out = run_command("tasklist /FO CSV /NH", capture_output=True) or ""
+        for row in csv_out.splitlines()[:limit]:
+            parts = [p.strip('"') for p in row.split('","')]
+            if len(parts) >= 2 and parts[0]:
+                lines.append(f"{parts[0]} (PID:{parts[1]})")
+
+    return "\n".join(lines) if lines else "未能获取运行任务列表"
+
+
+def normalize_process_name(name):
+    cleaned = (name or "").strip().strip('"').strip("'")
+    if not cleaned:
+        return ""
+    if not cleaned.lower().endswith(".exe"):
+        cleaned += ".exe"
+    return cleaned
+
+
+def kill_processes(process_names):
+    """在终端终止指定进程（带系统关键进程保护）"""
+    killed = []
+    skipped = []
+    for raw_name in process_names:
+        proc = normalize_process_name(raw_name)
+        if not proc:
+            continue
+        if proc.lower() in PROTECTED_PROCESSES:
+            skipped.append(proc)
+            continue
+        result = run_command(f'taskkill /F /IM "{proc}"', capture_output=True)
+        if result is not None and ("success" in result.lower() or "成功" in result):
+            killed.append(proc)
+        else:
+            skipped.append(proc)
+    return killed, skipped
+
+
+def lock_screen():
+    """锁定 Windows 屏幕"""
+    ok = ctypes.windll.user32.LockWorkStation()
+    if not ok:
+        run_command("rundll32.exe user32.dll,LockWorkStation")
+    return "已锁定电脑屏幕"
+
+
+# ─────────────────────────────────────────────
 # AI 调用
 # ─────────────────────────────────────────────
 
 def build_client():
-    if not DEEPSEEK_API_KEY or DEEPSEEK_API_KEY == "xxxxxxxxx":
+    if not DEEPSEEK_API_KEY:
         return None
     return OpenAI(api_key=DEEPSEEK_API_KEY, base_url=DEEPSEEK_BASE_URL)
 
@@ -408,43 +480,94 @@ def call_ai_simple(system_prompt, user_content):
     return (response.choices[0].message.content or "").strip() or "[空回复]"
 
 
+PC_TOOL_SPECS = [
+    {
+        "type": "function",
+        "function": {
+            "name": "list_running_tasks",
+            "description": "查看电脑当前正在运行的有窗口任务和进程",
+            "parameters": {"type": "object", "properties": {}, "required": []},
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "kill_process",
+            "description": "在终端强制结束指定进程（如 cloudmusic.exe）",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "process_name": {"type": "string", "description": "进程名称，如 WeChat.exe"}
+                },
+                "required": ["process_name"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "lock_screen",
+            "description": "立即锁定电脑屏幕",
+            "parameters": {"type": "object", "properties": {}, "required": []},
+        },
+    },
+]
+
+
+def run_pc_tool(name, arguments):
+    try:
+        args = json.loads(arguments or "{}")
+    except json.JSONDecodeError:
+        args = {}
+
+    if name == "list_running_tasks":
+        return get_running_tasks()
+    if name == "kill_process":
+        proc = str(args.get("process_name", "")).strip()
+        killed, skipped = kill_processes([proc])
+        if killed:
+            return f"已终止进程：{', '.join(killed)}"
+        return f"未能终止或受保护跳过：{', '.join(skipped) or proc}"
+    if name == "lock_screen":
+        return lock_screen()
+    return f"未知工具：{name}"
+
+
 def call_ai_chat(user_message):
-    """多轮对话：system_prompt + history + 新消息"""
+    """多轮对话：system_prompt + 最近记录 + 新消息，AI 可调用 PC 工具"""
     client = build_client()
     if client is None:
         return "请先设置有效的 DEEPSEEK_API_KEY。"
 
     with CHAT_LOCK:
-        history_snapshot = list(load_chat_history())
+        history = load_chat_history()[-AI_HISTORY_LIMIT:]
 
-    # 这里会把本地 chat.json 里的历史内容一并发给外部模型。
-    history_text = json.dumps(load_chat_history(), ensure_ascii=False, indent=2)
-    system_with_history = (
-        f"{CHAT_SYSTEM_PROMPT}\n\n"
-        f"以下是对话历史记录，供你了解用户近期在做什么：\n{history_text}"
-    )
-
-    messages = [{"role": "system", "content": system_with_history}]
+    messages = [{"role": "system", "content": CHAT_SYSTEM_PROMPT}]
     messages.extend(
-        {
-            "role": "user" if item.get("speaker") == "user" else "assistant",
-            "content": item.get("text", ""),
-        }
-        for item in history_snapshot
-        if isinstance(item, dict) and item.get("text")
+        {"role": "user" if item.get("speaker") == "user" else "assistant", "content": item["text"]}
+        for item in history
+        if item.get("text")
     )
     messages.append({"role": "user", "content": user_message})
 
-    response = client.chat.completions.create(
-        model=MODEL_NAME,
-        messages=messages,
-        stream=False,
-    )
-    reply = (response.choices[0].message.content or "").strip() or "[空回复]"
+    reply = ""
+    for _ in range(3):
+        message = client.chat.completions.create(
+            model=MODEL_NAME, messages=messages, tools=PC_TOOL_SPECS, stream=False
+        ).choices[0].message
+        reply = (message.content or "").strip()
+        if not message.tool_calls:
+            break
+        messages.append(message.model_dump(exclude_none=True))
+        for call in message.tool_calls:
+            output = run_pc_tool(call.function.name, call.function.arguments)
+            update_state("status", output, terminal_line(f"工具 {call.function.name}：{output}"))
+            messages.append({"role": "tool", "tool_call_id": call.id, "content": output})
+            reply = output
+    reply = reply or "[空回复]"
 
     append_chat_message("user", user_message)
     append_chat_message("ai", reply)
-
     return reply
 
 
@@ -453,19 +576,23 @@ def call_ai_chat(user_message):
 # ─────────────────────────────────────────────
 
 def build_decision_prompt():
-    history_json = json.dumps(load_history(), ensure_ascii=False, indent=2)
+    history_json = json.dumps(load_history()[-AI_HISTORY_LIMIT:], ensure_ascii=False, indent=2)
     return (
-        f"以下是手机屏幕OCR历史记录：\n{history_json}\n\n"
-        "现在要不要截图检查用户在干什么？只回答 是 或 否，附一句极简理由。"
+        f"以下是电脑屏幕OCR历史记录：\n{history_json}\n\n"
+        "现在要不要截屏检查用户在干什么？只回答 是 或 否，附一句极简理由。"
     )
 
 
-def build_ocr_judge_prompt(ocr_text):
+def build_ocr_judge_prompt(ocr_text, running_tasks):
     return (
-        f"以下是刚刚截图的OCR文字：\n{ocr_text}\n\n"
-        "用户是在学习还是在摸鱼？\n"
-        "下一次看是什么时候？第二行回车输入数字，单位是秒。范围在0到正无穷s\n"
-        "第三行输入给用户的简洁回答。"
+        f"以下是刚刚电脑截屏的OCR文字：\n{ocr_text or '[无文字]'}\n\n"
+        f"以下是终端查到的当前运行任务：\n{running_tasks}\n\n"
+        "请严格按 5 行格式判断：\n"
+        "1. 学习 或 摸鱼\n"
+        "2. 下次检查等待秒数（30到3600之间的整数）\n"
+        "3. KILL: 需要终止的进程名（逗号分隔），不终止则写 KILL: 无\n"
+        "4. LOCK: 是 或 否（是否立即锁屏）\n"
+        "5. 给用户的简洁中文回应（不超过30字）"
     )
 
 
@@ -483,69 +610,30 @@ def parse_interval_seconds(text):
 
 
 def parse_ocr_judge(reply):
-    """返回 (is_studying: bool, next_interval_seconds: int, message: str)"""
+    """返回 (is_studying, next_interval_seconds, kill_targets, should_lock, message)"""
     lines = [l.strip() for l in reply.strip().splitlines() if l.strip()]
     first = lines[0] if lines else ""
     is_studying = first.startswith("学习")
     next_interval = parse_interval_seconds(lines[1] if len(lines) > 1 else "")
-    message = lines[2] if len(lines) > 2 else ""
+
+    kill_line = lines[2] if len(lines) > 2 else ""
+    kill_targets = []
+    if kill_line.upper().startswith("KILL:"):
+        raw_kills = kill_line.split(":", 1)[1].strip()
+        if raw_kills and raw_kills not in ("无", "none", "None", "NO", "no"):
+            kill_targets = [p.strip() for p in re.split(r"[,，、\s]+", raw_kills) if p.strip()]
+
+    lock_line = lines[3] if len(lines) > 3 else ""
+    should_lock = False
+    if lock_line.upper().startswith("LOCK:"):
+        lock_val = lock_line.split(":", 1)[1].strip().lower()
+        should_lock = lock_val.startswith("是") or lock_val.startswith("yes") or lock_val == "true"
+
+    message = lines[4] if len(lines) > 4 else ""
     if not message:
-        message = "继续，别停。" if is_studying else "📵 别摸鱼，回去学习！"
-    return is_studying, next_interval, message
+        message = "继续保持，加油！" if is_studying else "📵 别摸鱼了，回去学习！"
 
-
-# ─────────────────────────────────────────────
-# ADB 操作
-# ─────────────────────────────────────────────
-
-def take_screenshot():
-    command = f'{adb_command("exec-out screencap -p")} > "{SCREENSHOT_PATH}"'
-    run_command(command)
-
-
-def perform_ocr():
-    """通用 OCR 调用：用 OCR_COMMAND 模板拼命令，优先读输出文件，兜底读 stdout"""
-    if not os.path.exists(OCR_EXE_PATH):
-        return ""
-    if not os.path.exists(SCREENSHOT_PATH) or os.path.getsize(SCREENSHOT_PATH) == 0:
-        return ""
-    try:
-        if os.path.exists(OCR_OUTPUT_PATH):
-            os.remove(OCR_OUTPUT_PATH)
-    except OSError:
-        pass
-    command = OCR_COMMAND.format(exe=OCR_EXE_PATH, input=SCREENSHOT_PATH, output=OCR_OUTPUT_PATH)
-    ocr_console = run_command(command, capture_output=True)
-    # 优先读输出文件
-    if os.path.exists(OCR_OUTPUT_PATH):
-        try:
-            with open(OCR_OUTPUT_PATH, "r", encoding="utf-8") as f:
-                text = f.read().strip()
-            if text:
-                return text
-        except OSError:
-            pass
-    # 兜底：读 stdout
-    return (ocr_console or "").strip()
-
-
-def is_no_text_ocr_result(ocr_text):
-    """判断 OCR 是否返回了有效文字"""
-    text = (ocr_text or "").strip()
-    if not text:
-        return True
-    return False
-
-
-def kill_non_study_apps():
-    for pkg in NON_STUDY_PACKAGES:
-        run_command(adb_command(f"shell am force-stop {pkg}"))
-    print(f"已关闭 {len(NON_STUDY_PACKAGES)} 个非学习应用。")
-
-
-def lock_screen():
-    run_command(adb_command("shell input keyevent 26"))
-    print("已锁屏。")
+    return is_studying, next_interval, kill_targets, should_lock, message
 
 
 # ─────────────────────────────────────────────
@@ -573,61 +661,9 @@ def get_state_snapshot():
         snapshot = dict(APP_STATE)
         snapshot["history_count"] = len(load_history())
         snapshot["chat_count"] = len(load_chat_history())
-        snapshot["automation_running"] = bool(ADB_SERIAL)
         return snapshot
 
 
-def select_device_or_connect():
-    """在 HTTP server 启动之前完成设备连接，阻塞直到成功或放弃"""
-    global ADB_SERIAL
-
-    # 先看有没有已连接的设备
-    devices = get_connected_devices()
-    if len(devices) == 1:
-        ADB_SERIAL = devices[0]
-        print(f"检测到已连接设备：{ADB_SERIAL}")
-        return
-    if len(devices) > 1:
-        print("检测到多个设备：")
-        for idx, d in enumerate(devices, 1):
-            print(f"  {idx}. {d}")
-        chosen = input("请输入设备序列号（直接回车使用第一个）: ").strip()
-        ADB_SERIAL = chosen if chosen in devices else devices[0]
-        print(f"使用设备：{ADB_SERIAL}")
-        return
-
-    # 无已连接设备，要求输入设备地址
-    while True:
-        addr = input("请输入设备地址 (格式: 192.168.1.x:yyyyy 或直接输入 x:yyyyy): ").strip()
-        
-        # 如果只输入了 x:port，自动补全
-        if addr.startswith("192.168.1."):
-            target = addr
-        elif ":" in addr and addr.split(":")[0].isdigit():
-            target = f"192.168.1.{addr}"
-        else:
-            print("错误：格式不正确。请输入如 145:38883 或完整的 192.168.1.145:38883")
-            continue
-        
-        # 如果 target 已经在设备列表里，先断开再重连
-        if target in get_connected_devices():
-            run_command(f"{adb_base_command()} disconnect {target}", capture_output=True)
-            time.sleep(0.3)
-        
-        # 尝试连接
-        result = run_command(f"{adb_base_command()} connect {target}", capture_output=True)
-        if result and "connected" in result.lower():
-            devices = get_connected_devices()
-            if target in devices:
-                print(f"✓ 连接成功：{target}")
-                ADB_SERIAL = target
-                return
-        
-        print(f"连接失败：{target}")
-        retry = input("是否重试？(y/n): ").strip().lower()
-        if retry != "y":
-            print("跳过设备连接，自动化功能不可用。")
-            return
 # ─────────────────────────────────────────────
 # 主自动化循环
 # ─────────────────────────────────────────────
@@ -636,45 +672,48 @@ def automation_loop():
     with STATE_LOCK:
         APP_STATE["automation_running"] = True
 
-    next_interval_seconds = INITIAL_LOOP_INTERVAL_SECONDS
+    next_interval_seconds = 0
     while True:
         if next_interval_seconds > 0:
             time.sleep(next_interval_seconds)
+        next_interval_seconds = DEFAULT_NEXT_CHECK_SECONDS
         try:
-            # Step 1: AI 决策要不要截图
+            # Step 1: AI 决策要不要截屏
             decision_reply = call_ai_simple(DECISION_SYSTEM_PROMPT, build_decision_prompt())
             update_state("decision", decision_reply, terminal_line(f"决策：{decision_reply.splitlines()[0]}"))
 
             if not is_yes_reply(decision_reply):
-                update_state("status", "暂不截图", terminal_line("决策：暂不截图，继续等待"))
+                update_state("status", "暂不截屏", terminal_line("决策：暂不截屏，继续等待"))
                 continue
 
-            # Step 2: 截图 + OCR
-            update_state("status", "截图中…", terminal_line("开始截图OCR"))
-            take_screenshot()
-            ocr_text = perform_ocr()
+            # Step 2: 电脑截屏 + OCR + 查询当前运行任务
+            update_state("status", "截屏并读取运行任务中…", terminal_line("开始电脑截屏与OCR"))
+            try:
+                take_screenshot()
+                ocr_text = perform_ocr()
+            finally:
+                remove_temp_files()
 
-            # Step 3: 无文字 = 手机没开机/无内容，按学习态处理
-            if is_no_text_ocr_result(ocr_text):
+            running_tasks = get_running_tasks()
+
+            # Step 3: 无文字且无有效信息时按空闲处理
+            if is_no_text_ocr_result(ocr_text) and not running_tasks:
                 next_interval_seconds = NO_TEXT_NEXT_CHECK_SECONDS
-                no_text_message = f"手机没开机或无内容，{next_interval_seconds} 秒后再看"
+                no_text_message = f"屏幕无内容或已锁屏，{next_interval_seconds} 秒后再看"
                 append_chat_message("ai", no_text_message)
-                update_state(
-                    "status",
-                    no_text_message,
-                    terminal_line(f"OCR无文字：{no_text_message}"),
-                )
+                update_state("status", no_text_message, terminal_line(f"OCR无文字：{no_text_message}"))
                 continue
 
-            # Step 4: 有文字，让 AI 判断是不是在学习
-            append_history_record(ocr_text)
-            update_state("ocr", ocr_text, terminal_line(f"OCR：{ocr_text[:50]}"))
+            # Step 4: 发给 AI 判断学习/摸鱼、是否杀进程/锁屏
+            if ocr_text:
+                append_history_record(ocr_text)
+                update_state("ocr", ocr_text, terminal_line(f"OCR：{ocr_text[:50]}"))
 
-            judge_reply = call_ai_simple(SUPERVISOR_SYSTEM_PROMPT, build_ocr_judge_prompt(ocr_text))
-            is_studying, next_interval_seconds, user_message = parse_ocr_judge(judge_reply)
+            judge_reply = call_ai_simple(SUPERVISOR_SYSTEM_PROMPT, build_ocr_judge_prompt(ocr_text, running_tasks))
+            is_studying, next_interval_seconds, kill_targets, should_lock, user_message = parse_ocr_judge(judge_reply)
             update_state("judge", judge_reply, terminal_line(f"判断：{judge_reply.splitlines()[0]}"))
 
-            if is_studying:
+            if is_studying and not kill_targets and not should_lock:
                 append_chat_message("ai", user_message)
                 update_state(
                     "status",
@@ -683,7 +722,7 @@ def automation_loop():
                 )
                 continue
 
-            # Step 5: 摸鱼 → 推系统消息 + 关App + 锁屏
+            # Step 5: 摸鱼或 AI 要求执行终端动作
             push_sys_message(f"{user_message}\n{next_interval_seconds} 秒后再看")
             update_state(
                 "warn",
@@ -691,13 +730,25 @@ def automation_loop():
                 terminal_line(f"摸鱼警告：{user_message}；{next_interval_seconds} 秒后再看"),
             )
 
-            time.sleep(0.5)
-            kill_non_study_apps()
-            time.sleep(0.5)
-            lock_screen()
-            update_state("status", "已关闭娱乐应用并锁屏", terminal_line("已关闭娱乐应用，已锁屏"))
+            actions_taken = []
+            if kill_targets:
+                killed, skipped = kill_processes(kill_targets)
+                if killed:
+                    actions_taken.append(f"已终止：{', '.join(killed)}")
+                if skipped:
+                    actions_taken.append(f"跳过：{', '.join(skipped)}")
+
+            if should_lock:
+                time.sleep(0.5)
+                lock_screen()
+                actions_taken.append("已锁屏")
+
+            if actions_taken:
+                summary = "；".join(actions_taken)
+                update_state("status", summary, terminal_line(summary))
 
         except Exception as error:
+            next_interval_seconds = ERROR_RETRY_SECONDS
             update_state("status", f"异常：{error}", terminal_line(f"自动化异常：{error}"))
 
 
@@ -707,7 +758,6 @@ def automation_loop():
 
 class AppHandler(SimpleHTTPRequestHandler):
     def log_message(self, fmt, *args):
-        # 屏蔽 GET /api/state 的轮询日志，避免刷屏
         if "/api/state" in (args[0] if args else ""):
             return
         super().log_message(fmt, *args)
@@ -733,6 +783,12 @@ class AppHandler(SimpleHTTPRequestHandler):
         super().do_GET()
 
     def do_POST(self):
+        host = self.headers.get("Host", "")
+        content_type = self.headers.get("Content-Type", "")
+        if host not in (f"{HOST}:{PORT}", f"localhost:{PORT}") or not content_type.startswith("application/json"):
+            self._send_json({"error": "Forbidden"}, status=403)
+            return
+
         if self.path == "/api/chat":
             try:
                 length = int(self.headers.get("Content-Length", "0"))
@@ -761,7 +817,6 @@ class AppHandler(SimpleHTTPRequestHandler):
             return
 
         self._send_json({"error": "Not found"}, status=404)
-        return
 
     def do_PUT(self):
         self._handle_chat_history_mutation("PUT")
@@ -821,33 +876,33 @@ def start_server():
 
 
 # ─────────────────────────────────────────────
-# 入口：先连设备，再开 server
+# 入口
 # ─────────────────────────────────────────────
 
 def main():
-    global ADB_PATH
-
     ensure_history_file()
     ensure_chat_file()
     seed_chat_history()
-    ADB_PATH = resolve_adb_path()
-    print(f"ADB路径：{ADB_PATH}")
 
-    # ① 先完成设备连接（阻塞，在终端交互）
-    select_device_or_connect()
+    print(f"OCR 路径：{OCR_EXE_PATH}")
+    ready = True
+    if not DEEPSEEK_API_KEY:
+        print("缺少 DEEPSEEK_API_KEY：请在 config.json 里填写。")
+        ready = False
+    if not os.path.exists(OCR_EXE_PATH):
+        print("找不到 OCR 程序：请检查 config.json 里的 OCR_EXE_PATH 或 ocr/ocr.bat。")
+        ready = False
 
-    # ② 再启动 HTTP server 和浏览器
     server = start_server()
     url = f"{BASE_URL}/"
     print(f"\nHTTP server 已启动：{url}")
     threading.Timer(0.4, lambda: webbrowser.open(url)).start()
 
-    # ③ 启动自动化循环
-    if ADB_SERIAL:
+    if ready:
         update_state("status", "自动化循环已启动", terminal_line("自动化循环已启动"))
         threading.Thread(target=automation_loop, daemon=True).start()
     else:
-        update_state("status", "未连接设备，自动化不可用", terminal_line("未连接设备"))
+        update_state("status", "配置未就绪，自动化不可用", terminal_line("配置未就绪"))
 
     try:
         while True:
